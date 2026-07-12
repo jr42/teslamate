@@ -595,5 +595,37 @@ defmodule TeslaMate.Vehicles.Vehicle.DrivingTest do
 
       refute_receive _
     end
+
+    test "refreshes geofence on idle polls when arriving without a tracked drive",
+         %{test: name} do
+      ts = DateTime.utc_now() |> DateTime.to_unix(:millisecond)
+
+      idle = fn lat, lng, t ->
+        online_event(t, drive_state: %{timestamp: t, latitude: lat, longitude: lng})
+      end
+
+      # The car stays online and idle the whole time (no shift_state → no drive is
+      # ever tracked). It only moves into the geofence on a later idle poll, well
+      # after online entry. Without re-resolving on idle polls the MQTT geofence
+      # would stay stale (nil) forever.
+      events = [
+        {:ok, idle.(0.0, 0.0, ts)},
+        {:ok, idle.(0.0, 0.0, ts + 1)},
+        {:ok, idle.(0.0, 0.0, ts + 2)},
+        {:ok, idle.(90, 45, ts + 3)},
+        {:ok, fn -> Process.sleep(10_000) end}
+      ]
+
+      :ok = start_vehicle(name, events, settings: %{use_streaming_api: false})
+
+      assert_receive {:start_state, _car, :online, date: _}
+      assert_receive {:pubsub, {:broadcast, _, _, %Summary{state: :online, geofence: nil}}}
+
+      # The idle poll at 90,45 must re-resolve and broadcast the geofence even
+      # though no drive was ever tracked.
+      assert_receive {:pubsub,
+                      {:broadcast, _, _,
+                       %Summary{state: :online, geofence: %GeoFence{name: "South Pole"}}}}
+    end
   end
 end

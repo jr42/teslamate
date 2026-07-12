@@ -1666,6 +1666,8 @@ defmodule TeslaMate.Vehicles.Vehicle do
   end
 
   defp try_to_suspend(vehicle, current_state, %Data{car: car} = data) do
+    data = %Data{data | geofence: resolve_geofence(vehicle, data)}
+
     {suspend_after_idle_min, suspend_min, i} =
       case {car.settings, streaming?(data)} do
         {%CarSettings{use_streaming_api: true}, true} -> {3, 30, 2}
@@ -1730,8 +1732,7 @@ defmodule TeslaMate.Vehicles.Vehicle do
       {:error, :unlocked} ->
         if suspend? and not service_mode?, do: Logger.warning("Unlocked ...", car_id: car.id)
 
-        {:keep_state_and_data,
-         [broadcast_summary(), schedule_fetch(default_interval() * i, data)]}
+        {:keep_state, data, [broadcast_summary(), schedule_fetch(default_interval() * i, data)]}
 
       :ok ->
         if suspend? do
@@ -1742,7 +1743,7 @@ defmodule TeslaMate.Vehicles.Vehicle do
 
           case current_state do
             {:suspended, _} ->
-              {:keep_state_and_data, events}
+              {:keep_state, data, events}
 
             _ ->
               Logger.info("Suspending logging", car_id: car.id)
@@ -1751,11 +1752,24 @@ defmodule TeslaMate.Vehicles.Vehicle do
                %Data{data | last_state_change: DateTime.utc_now()}, events}
           end
         else
-          {:keep_state_and_data,
-           [broadcast_summary(), schedule_fetch(default_interval() * i, data)]}
+          {:keep_state, data, [broadcast_summary(), schedule_fetch(default_interval() * i, data)]}
         end
     end
   end
+
+  # `Data.geofence` is only refreshed on tracked drive/charge transitions. On
+  # plain idle `:online`/`:suspended` polls it is left untouched, so a car that
+  # enters or leaves a geofence with no drive tracked — e.g. the final leg of a
+  # trip lands inside a raised POLLING_ONLINE_INTERVAL gap — keeps a stale value
+  # on the MQTT `geofence` topic even though `location` is republished every
+  # poll. Re-resolve it from the current position: a cheap indexed lookup, no
+  # position insert and no terrain lookup.
+  defp resolve_geofence(%Vehicle{drive_state: %Drive{latitude: lat, longitude: lng}}, data)
+       when is_number(lat) and is_number(lng) do
+    call(data.deps.locations, :find_geofence, [%{latitude: lat, longitude: lng}])
+  end
+
+  defp resolve_geofence(_vehicle, %Data{geofence: geofence}), do: geofence
 
   defp can_fall_asleep(vehicle, %Data{car: car}) do
     case {vehicle, car.settings} do
